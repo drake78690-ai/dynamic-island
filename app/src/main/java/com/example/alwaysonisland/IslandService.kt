@@ -29,6 +29,10 @@ import android.widget.TextView
 
 class IslandService : Service() {
 
+    companion object {
+        const val ACTION_UPDATE_ISLAND = "com.example.alwaysonisland.UPDATE_ISLAND"
+    }
+
     private lateinit var windowManager: WindowManager
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var container: FrameLayout
@@ -40,11 +44,15 @@ class IslandService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var currentAnimator: ValueAnimator? = null
     private var lastRingerMode: Int = -1
+    private var isExpanded = false
 
     private var idleWidthPx = 0
     private var idleHeightPx = 0
+    private var idleRadiusPx = 0f
     private var expandedWidthPx = 0
     private var expandedHeightPx = 0
+    private var yOffsetPx = 0
+    private var xOffsetPx = 0
 
     private val collapseRunnable = Runnable {
         animatePill(expanded = false)
@@ -57,7 +65,6 @@ class IslandService : Service() {
                     AudioManager.EXTRA_RINGER_MODE,
                     AudioManager.RINGER_MODE_NORMAL
                 )
-                // Ignore the initial sticky broadcast when the service first starts
                 if (lastRingerMode == -1) {
                     lastRingerMode = mode
                     return
@@ -70,23 +77,29 @@ class IslandService : Service() {
         }
     }
 
+    private val configUpdateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_UPDATE_ISLAND) {
+                loadDimensionsFromPrefs()
+                if (!isExpanded) {
+                    applyIdleLayout()
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        loadDimensionsFromPrefs()
 
         val density = resources.displayMetrics.density
-        // Adjust these dp values to align with your OnePlus camera cutout
-        idleWidthPx = (105 * density).toInt()
-        idleHeightPx = (32 * density).toInt()
-        expandedWidthPx = (220 * density).toInt()
-        expandedHeightPx = (44 * density).toInt()
-        val yOffsetPx = (8 * density).toInt()
 
         pillBackground = GradientDrawable().apply {
             setColor(Color.BLACK)
-            cornerRadius = idleHeightPx / 2f
+            cornerRadius = idleRadiusPx
         }
 
         container = FrameLayout(this).apply {
@@ -147,6 +160,7 @@ class IslandService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = xOffsetPx
             y = yOffsetPx
         }
 
@@ -154,11 +168,49 @@ class IslandService : Service() {
 
         val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         lastRingerMode = audioManager.ringerMode
-        val filter = IntentFilter(AudioManager.RINGER_MODE_CHANGED_ACTION)
+
+        val ringerFilter = IntentFilter(AudioManager.RINGER_MODE_CHANGED_ACTION)
+        val updateFilter = IntentFilter(ACTION_UPDATE_ISLAND)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(ringerModeReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(ringerModeReceiver, ringerFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(configUpdateReceiver, updateFilter, RECEIVER_NOT_EXPORTED)
         } else {
-            registerReceiver(ringerModeReceiver, filter)
+            registerReceiver(ringerModeReceiver, ringerFilter)
+            registerReceiver(configUpdateReceiver, updateFilter)
+        }
+    }
+
+    private fun loadDimensionsFromPrefs() {
+        val prefs = getSharedPreferences("island_prefs", Context.MODE_PRIVATE)
+        val density = resources.displayMetrics.density
+
+        val widthDp = prefs.getInt("width_dp", 105)
+        val heightDp = prefs.getInt("height_dp", 32)
+        val yDp = prefs.getInt("y_offset_dp", 8)
+        val xDp = prefs.getInt("x_offset_dp", 0)
+        val radiusDp = prefs.getInt("corner_radius_dp", 16)
+
+        idleWidthPx = (widthDp * density).toInt()
+        idleHeightPx = (heightDp * density).toInt()
+        yOffsetPx = (yDp * density).toInt()
+        xOffsetPx = (xDp * density).toInt()
+        idleRadiusPx = radiusDp * density
+
+        expandedWidthPx = maxOf((220 * density).toInt(), idleWidthPx)
+        expandedHeightPx = maxOf((44 * density).toInt(), idleHeightPx)
+    }
+
+    private fun applyIdleLayout() {
+        params.width = idleWidthPx
+        params.height = idleHeightPx
+        params.x = xOffsetPx
+        params.y = yOffsetPx
+        pillBackground.cornerRadius = idleRadiusPx
+
+        try {
+            windowManager.updateViewLayout(container, params)
+        } catch (_: IllegalArgumentException) {
+            // View already removed
         }
     }
 
@@ -187,12 +239,15 @@ class IslandService : Service() {
     }
 
     private fun animatePill(expanded: Boolean) {
+        isExpanded = expanded
         currentAnimator?.cancel()
 
         val startW = params.width
         val startH = params.height
+        val startR = pillBackground.cornerRadius
         val endW = if (expanded) expandedWidthPx else idleWidthPx
         val endH = if (expanded) expandedHeightPx else idleHeightPx
+        val endR = if (expanded) expandedHeightPx / 2f else idleRadiusPx
 
         if (expanded) {
             contentLayout.visibility = View.VISIBLE
@@ -205,7 +260,9 @@ class IslandService : Service() {
                 val f = animator.animatedValue as Float
                 params.width = (startW + (endW - startW) * f).toInt()
                 params.height = (startH + (endH - startH) * f).toInt()
-                pillBackground.cornerRadius = params.height / 2f
+                params.x = xOffsetPx
+                params.y = yOffsetPx
+                pillBackground.cornerRadius = startR + (endR - startR) * f
                 contentLayout.alpha = if (expanded) f.coerceIn(0f, 1f) else (1f - f).coerceIn(0f, 1f)
 
                 try {
@@ -253,14 +310,13 @@ class IslandService : Service() {
         currentAnimator?.cancel()
         try {
             unregisterReceiver(ringerModeReceiver)
-        } catch (_: IllegalArgumentException) {
-            // Already unregistered
-        }
+        } catch (_: IllegalArgumentException) {}
+        try {
+            unregisterReceiver(configUpdateReceiver)
+        } catch (_: IllegalArgumentException) {}
         try {
             windowManager.removeView(container)
-        } catch (_: IllegalArgumentException) {
-            // Already removed
-        }
+        } catch (_: IllegalArgumentException) {}
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
